@@ -6,7 +6,6 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using MacUI.Core;
 
@@ -14,9 +13,9 @@ namespace MacUI.Windows;
 
 /// <summary>
 /// macOS 风格前台调度(Cmd+Tab 的 Ctrl+Tab 版):
-/// Ctrl+Tab 打开居中应用条并选中下一个应用;按住 Ctrl 连按 Tab 循环、
+/// 热键(默认 Ctrl+Tab)打开居中应用条并选中下一个应用;按住主修饰键连按循环、
 /// Shift+Tab 反向;**鼠标悬停在某个图标上也会选中它**;
-/// 松开 Ctrl 切换到当前选中(悬停优先)的应用;Esc 取消。
+/// 松开主修饰键切换到当前选中(悬停优先)的应用;Esc 取消。
 /// 面板为极低透明度的深色 frost,不遮背景。
 /// </summary>
 public partial class AppSwitcherWindow : Window
@@ -34,8 +33,9 @@ public partial class AppSwitcherWindow : Window
         _ctrlPoll = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _ctrlPoll.Tick += (_, _) =>
         {
-            // 松开 Ctrl → 提交切换(macOS 手感)
-            if ((Native.GetAsyncKeyState(Native.VK_CONTROL) & 0x8000) == 0) { Commit(); return; }
+            // 松开「热键的主修饰键」→ 提交切换(macOS 手感)。
+            // 用 KeyboardHook.HoldVk 而不是写死 Ctrl:热键改成 Alt+Tab 时这里也要跟着走。
+            if ((Native.GetAsyncKeyState(KeyboardHook.HoldVk) & 0x8000) == 0) { Commit(); return; }
 
             // 左右方向键切换选择(边沿触发,面板不持焦点也能全局响应)
             bool left = (Native.GetAsyncKeyState(0x25) & 0x8000) != 0;   // VK_LEFT
@@ -77,10 +77,24 @@ public partial class AppSwitcherWindow : Window
             ? (fgIndex >= 0 ? (fgIndex + 1) % _apps.Count : 0)
             : 0;
 
+        // 居中到「鼠标所在显示器」,缩放比用该屏自己的(多屏 150% 时才不会偏)
+        double scale = 1.0;
+        double monLeft = 0, monTop = 0,
+               monW = SystemParameters.PrimaryScreenWidth,
+               monH = SystemParameters.PrimaryScreenHeight;
+        if (Native.GetCursorMonitor(out var mon, out _, out double s))
+        {
+            scale = s > 0 ? s : 1.0;
+            monLeft = mon.Left / scale;
+            monTop = mon.Top / scale;
+            monW = (mon.Right - mon.Left) / scale;
+            monH = (mon.Bottom - mon.Top) / scale;
+        }
+
         double w = Math.Min(_apps.Count * 70 + 32, 900);
         Width = w;
-        Left = (SystemParameters.PrimaryScreenWidth - w) / 2;
-        Top = SystemParameters.PrimaryScreenHeight * 0.42;
+        Left = monLeft + (monW - w) / 2;
+        Top = monTop + monH * 0.42;
         Opacity = 0;
         Show();
         var anim = new System.Windows.Media.Animation.DoubleAnimation(1, TimeSpan.FromMilliseconds(120));
@@ -110,12 +124,22 @@ public partial class AppSwitcherWindow : Window
         catch { /* 目标可能已退出 */ }
     }
 
+    /// <summary>
+    /// 真正关掉窗口(而不是 Hide)。
+    /// Hide 会留下一个永不销毁的 HWND + DWM 磨砂资源,每按一次 Ctrl+Tab 就攒一个;
+    /// 关掉后下次由 HandleHotkey 重新创建,一次性成本只有几毫秒。
+    /// </summary>
     private void CloseSelf()
     {
+        if (_closed) return;
+        _closed = true;
         _ctrlPoll.Stop();
-        Hide();
         _current = null;
+        if (IsVisible) Hide();   // 先立刻消失,再走关闭流程,避免看到退场残影
+        Close();
     }
+
+    private bool _closed;
 
     // ---------------- 条目构建 / 悬停选中 ----------------
 
@@ -128,23 +152,8 @@ public partial class AppSwitcherWindow : Window
             var app = _apps[i];
             int index = i;
 
-            var icon = new Image
-            {
-                Width = 46, Height = 46,
-                HorizontalAlignment = HorizontalAlignment.Center,
-            };
-            var hIcon = Native.GetWindowIcon(app.Hwnd);
-            if (hIcon != IntPtr.Zero)
-            {
-                try
-                {
-                    var bmp = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                        hIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
-                    bmp.Freeze();
-                    icon.Source = bmp;
-                }
-                catch { /* 图标提取失败则留空 */ }
-            }
+            // 图标统一由 AppIcons 提供(带缓存 + 句柄即时归还),取不到给首字母色块
+            var visual = AppIcons.MakeVisual(app.Hwnd, app, 46, 11, 22);
 
             var label = new TextBlock
             {
@@ -162,7 +171,7 @@ public partial class AppSwitcherWindow : Window
                 CornerRadius = new CornerRadius(10),
                 Padding = new Thickness(4, 6, 4, 3),
                 Background = Brushes.Transparent,
-                Child = new StackPanel { Children = { icon, label } },
+                Child = new StackPanel { Children = { visual, label } },
                 Cursor = Cursors.Hand,
                 Tag = app,
                 RenderTransformOrigin = new Point(0.5, 0.5),

@@ -100,7 +100,7 @@ public static class AppCatalog
         return icon;
     }
 
-    /// <summary>确保常用 AppItem 填好 TargetPath 与 Icon(用于 Dock / 桌面图标)。</summary>
+    /// <summary>确保 AppItem 填好 TargetPath 与 Icon(Spotlight 结果列表用)。</summary>
     public static void Prepare(AppItem app)
     {
         if (app.TargetPath.Length == 0) app.TargetPath = ResolveTarget(app.ShortcutPath);

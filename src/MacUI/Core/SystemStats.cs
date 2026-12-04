@@ -35,7 +35,8 @@ public static class SystemStats
 
         b.AcOnline = s.ACLineStatus == 1;
         b.HasBattery = (s.BatteryFlag & 128) == 0;
-        if (b.HasBattery && s.BatteryLifePercent is > 0 and < 255)
+        // 255 = 未知;0 是合法电量(电脑快关机了),别当成未知
+        if (b.HasBattery && s.BatteryLifePercent is >= 0 and < 255)
             b.Percent = s.BatteryLifePercent;
         return b;
     }

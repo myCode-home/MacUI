@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 
 namespace MacUI.Core;
 
-/// <summary>应用配置(仅 Spotlight 搜索相关)。</summary>
+/// <summary>应用配置(Spotlight 搜索 / 前台调度 / 触顶状态栏)。</summary>
 public class AppConfig
 {
     public string Hotkey { get; set; } = "Ctrl+Space";   // Spotlight 呼出热键

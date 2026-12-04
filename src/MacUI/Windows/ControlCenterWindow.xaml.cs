@@ -138,11 +138,12 @@ public partial class ControlCenterWindow : Window
     {
         _currentScale = s;
         if (_hwnd == IntPtr.Zero) return;
-        double dpi = _dpi > 0 ? _dpi : 1.0;
+        double dpi = _monScale > 0 ? _monScale : (_dpi > 0 ? _dpi : 1.0);
         double wDip = ContentWidth * s;
         double hDip = _contentH * s;
-        double leftDip = SystemParameters.PrimaryScreenWidth - wDip - PanelRight;
-        double topDip = TopTarget + topOffset;
+        // 贴到「状态栏所在屏幕」的右缘上方 —— 多屏时不能按主屏宽度算
+        double leftDip = _monLeft + _monWidth - wDip - PanelRight;
+        double topDip = _monTop + TopTarget + topOffset;
 
         int wPx = Math.Max(8, (int)Math.Round(wDip * dpi));
         int hPx = Math.Max(8, (int)Math.Round(hDip * dpi));
@@ -155,6 +156,19 @@ public partial class ControlCenterWindow : Window
         Native.SetRoundRegion(_hwnd, wPx, hPx, rPx);
     }
 
+    /// <summary>当前面板锚定的显示器(状态栏所在屏)与缩放比。展开前刷新。</summary>
+    private double _monLeft, _monTop, _monWidth = 1920, _monScale = 1.0;
+
+    private void UpdateMonitorAnchor()
+    {
+        if (!Native.GetCursorMonitor(out var mon, out _, out double scale)) return;
+        if (scale <= 0) scale = _dpi > 0 ? _dpi : 1.0;
+        _monScale = scale;
+        _monLeft = mon.Left / scale;
+        _monTop = mon.Top / scale;
+        _monWidth = (mon.Right - mon.Left) / scale;
+    }
+
     public void SlideOut()
     {
         if (_isOut) { SlideIn(); return; }
@@ -163,6 +177,7 @@ public partial class ControlCenterWindow : Window
         _isOut = true;
         bool interrupted = _animating;
         if (!interrupted) RemeasureContent();
+        UpdateMonitorAnchor();   // 跟随鼠标/状态栏所在屏幕
 
         Show();
         Visibility = Visibility.Visible;
@@ -267,10 +282,16 @@ public partial class ControlCenterWindow : Window
         // 全部用物理像素比较:鼠标位置与窗口矩形同坐标系
         bool inside = p.X >= r.Left - 12 && p.X <= r.Right + 12
                    && p.Y >= r.Top - 12 && p.Y <= r.Bottom + 12;
-        // 鼠标回到顶部状态栏也算"仍在使用"
-        double dpi = _dpi > 0 ? _dpi : 1.0;
-        double cy = p.Y / dpi;
-        bool onBar = cy >= 0 && cy <= 32;
+
+        // 鼠标回到「本屏」的顶部状态栏也算仍在使用。
+        // 副屏的顶边不一定是 0(可能上下叠放),所以要按鼠标所在屏的 rcMonitor.Top 算。
+        double scale = _monScale > 0 ? _monScale : (_dpi > 0 ? _dpi : 1.0);
+        Native.GetMonitorForPoint(p.X, p.Y, out var mon, out _, out double cursorScale);
+        if (cursorScale > 0) scale = cursorScale;
+        double cy = p.Y / scale;
+        double monTop = mon.Top / scale;
+        bool onBar = cy >= monTop - 8 && cy <= monTop + 32;
+
         if (inside || onBar) { _outsideSince = null; return; }
         _outsideSince ??= DateTime.UtcNow;
         // 用户要求:移出 0.3 秒即收起

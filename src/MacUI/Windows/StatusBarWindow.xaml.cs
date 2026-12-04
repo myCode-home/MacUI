@@ -52,9 +52,7 @@ public partial class StatusBarWindow : Window
         Native.DarkTitle(hwnd, AppTheme.IsDark);
         Native.MakeNoActivate(hwnd);
 
-        Width = SystemParameters.PrimaryScreenWidth;
-        Left = 0;
-        Top = -Height - 8;
+        ApplyMonitorGeometry();
 
         UpdateClock();
         UpdateBattery();
@@ -63,6 +61,34 @@ public partial class StatusBarWindow : Window
         UpdateVolume();
         RefreshAppsRow();
     }
+
+    /// <summary>
+    /// 把状态栏贴到「鼠标所在显示器」的顶边并铺满该屏宽度。
+    /// 多屏时不能再用 SystemParameters.PrimaryScreenWidth —— 副屏可能更宽、位置更靠左/上;
+    /// 缩放比也用该屏自己的,否则在 150% 副屏上会整体算小。
+    /// </summary>
+    private void ApplyMonitorGeometry()
+    {
+        if (!Native.GetCursorMonitor(out var mon, out _, out double scale))
+        {
+            // 拿不到显示器信息时退回主屏
+            Width = SystemParameters.PrimaryScreenWidth;
+            Left = 0;
+            Top = -Height - 8;
+            return;
+        }
+
+        if (scale <= 0) scale = _dpi > 0 ? _dpi : 1.0;
+        _monLeft = mon.Left / scale;
+        _monTop = mon.Top / scale;
+        Width = (mon.Right - mon.Left) / scale;
+        Left = _monLeft;
+        // 收起时藏到该屏上缘之外(不能写死 -Height,副屏 top 可能不为 0)
+        Top = _monTop - Height - 8;
+    }
+
+    private double _monLeft;
+    private double _monTop;
 
     /// <summary>主题切换后重涂玻璃。</summary>
     public void RepaintGlass()
@@ -93,18 +119,29 @@ public partial class StatusBarWindow : Window
     private void PollCursor()
     {
         if (!Native.GetCursorPos(out var p)) return;
-        double dpi = _dpi > 0 ? _dpi : 1.0;
-        double cy = p.Y / dpi, cx = p.X / dpi;
+
+        // 鼠标所在显示器的顶边与缩放比(副屏 top 可能不是 0,缩放也可能不是 100%)
+        Native.GetMonitorForPoint(p.X, p.Y, out var mon, out _, out double scale);
+        if (scale <= 0) scale = _dpi > 0 ? _dpi : 1.0;
+
+        double cy = p.Y / scale, cx = p.X / scale;
+        double monTop = mon.Top / scale;
+        double monLeft = mon.Left / scale;
+        double monWidth = (mon.Right - mon.Left) / scale;
 
         // 右上角 10% 屏宽是窗口关闭/最小化/最大化按钮的区域:
         // 仅在「隐藏状态」下阻止呼出(防止贴过去盖住按钮);
         // 已展开时鼠标只要还悬停在状态栏上,面板就一直保持显示
-        double excludeFrom = SystemParameters.PrimaryScreenWidth * 0.90;
+        double excludeFrom = monLeft + monWidth * 0.90;
 
         if (!_shown)
         {
-            // 鼠标顶到屏幕最上缘 → 滑出(右上角排除区除外)
-            if (cy <= 4 && cx < excludeFrom) SlideDown();
+            // 鼠标顶到「当前屏」最上缘 → 滑出(先按当前屏重定位,再淡入)
+            if (cy <= monTop + 4 && cx < excludeFrom)
+            {
+                ApplyMonitorGeometry();
+                SlideDown();
+            }
             return;
         }
 
@@ -114,7 +151,7 @@ public partial class StatusBarWindow : Window
         bool inside = cy >= Top - 6 && cy <= Top + Height + 24;   // 全宽,只看纵向
         if (inside) { _retractSince = null; return; }
         _retractSince ??= DateTime.UtcNow;
-        int delay = App.Cfg?.StatusBarAutoHideDelay ?? 600;
+        int delay = App.Cfg?.StatusBarAutoHideDelay ?? 300;
         if ((DateTime.UtcNow - _retractSince.Value).TotalMilliseconds > delay) SlideUp();
     }
 
@@ -132,7 +169,7 @@ public partial class StatusBarWindow : Window
         UpdateIme();
         UpdateVolume();
         RefreshAppsRow();
-        var anim = new System.Windows.Media.Animation.DoubleAnimation(0, TimeSpan.FromMilliseconds(200))
+        var anim = new System.Windows.Media.Animation.DoubleAnimation(_monTop, TimeSpan.FromMilliseconds(200))
         {
             EasingFunction = new System.Windows.Media.Animation.QuadraticEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut },
         };
@@ -142,7 +179,7 @@ public partial class StatusBarWindow : Window
     private void SlideUp()
     {
         _shown = false;
-        var anim = new System.Windows.Media.Animation.DoubleAnimation(-Height - 8, TimeSpan.FromMilliseconds(200))
+        var anim = new System.Windows.Media.Animation.DoubleAnimation(_monTop - Height - 8, TimeSpan.FromMilliseconds(200))
         {
             EasingFunction = new System.Windows.Media.Animation.QuadraticEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseIn },
         };
@@ -193,38 +230,34 @@ public partial class StatusBarWindow : Window
         VolumeText.Text = vol >= 0 ? $"{vol}%" : "--";
     }
 
+    private string _appsSignature = "";
+
     private void RefreshAppsRow()
     {
         if (!_shown) return;   // 隐藏期间不重建(避免无谓开销)
+
         var apps = RunningApps.GetRunningApps(includeMinimized: true);
+        int count = Math.Min(apps.Count, 14);
+
+        // 窗口集合和标题都没变就不重建可视树:每 2 秒清空重加 14 个控件毫无必要
+        var sig = new System.Text.StringBuilder(160);
+        for (int i = 0; i < count; i++)
+            sig.Append(apps[i].Hwnd.ToInt64().ToString("X")).Append('#').Append(apps[i].Title).Append(';');
+        string signature = sig.ToString();
+        if (signature == _appsSignature && AppsRow.Children.Count == count) return;
+        _appsSignature = signature;
+
         AppsRow.Children.Clear();
-        int shown = 0;
-        foreach (var app in apps)
+        for (int i = 0; i < count; i++)
         {
-            if (shown >= 14) break;
-            var hIcon = Native.GetWindowIcon(app.Hwnd);
-            var img = new Image
-            {
-                Width = 22, Height = 22,
-                Margin = new Thickness(0, 0, 4, 0),
-                Cursor = Cursors.Hand,
-                Tag = app,
-                ToolTip = app.Title.Length > 0 ? app.Title : app.Process,
-            };
-            if (hIcon != IntPtr.Zero)
-            {
-                try
-                {
-                    var bmp = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(
-                        hIcon, Int32Rect.Empty, System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
-                    bmp.Freeze();
-                    img.Source = bmp;
-                }
-                catch { /* 忽略 */ }
-            }
-            img.MouseLeftButtonUp += (_, _) => ActivateApp(app);
-            AppsRow.Children.Add(img);
-            shown++;
+            var app = apps[i];
+            // 图标由 AppIcons 统一取(带缓存、句柄用完即还),取不到给首字母色块
+            var visual = AppIcons.MakeVisual(app.Hwnd, app, 22, 6, 11);
+            visual.Margin = new Thickness(0, 0, 4, 0);
+            visual.Cursor = Cursors.Hand;
+            visual.ToolTip = app.Title.Length > 0 ? app.Title : app.Process;
+            visual.MouseLeftButtonUp += (_, _) => ActivateApp(app);
+            AppsRow.Children.Add(visual);
         }
     }
 

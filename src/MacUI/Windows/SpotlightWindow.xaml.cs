@@ -44,9 +44,23 @@ public partial class SpotlightWindow : Window
 
     public void ShowPanel()
     {
-        var wa = SystemParameters.WorkArea;
-        Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
-        Top = wa.Height * 0.22;
+        // 居中到「鼠标所在显示器」:多屏时按主屏算会把面板弹到另一块屏上
+        double scale = 1.0;
+        double monLeft = 0, monTop = 0;
+        double monW = SystemParameters.PrimaryScreenWidth;
+        double monH = SystemParameters.PrimaryScreenHeight;
+
+        if (Native.GetCursorMonitor(out var mon, out _, out double s))
+        {
+            scale = s > 0 ? s : 1.0;
+            monLeft = mon.Left / scale;
+            monTop = mon.Top / scale;
+            monW = (mon.Right - mon.Left) / scale;
+            monH = (mon.Bottom - mon.Top) / scale;
+        }
+
+        Left = monLeft + (monW - Width) / 2;
+        Top = monTop + monH * 0.22;
 
         SearchBox.Text = "";
         UpdateResults("");

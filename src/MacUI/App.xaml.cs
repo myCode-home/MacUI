@@ -59,22 +59,58 @@ public partial class App : Application
         _spotHwnd = new WindowInteropHelper(_spotlight).EnsureHandle();
         HwndSource.FromHwnd(_spotHwnd)!.AddHook(WndProc);
         RegisterHotkey();
+
+        // 低级键盘钩子兜底:输入法(豆包/搜狗等)会用 WH_KEYBOARD_LL 吞掉 Ctrl+Tab,
+        // 优先级高于 RegisterHotKey。装自己的钩子抢在前面接住按键。
+        // 只在 RegisterSwitcherHotkeys 里装一次 —— 重复安装会把钩子拆了重建。
         RegisterSwitcherHotkeys();
+        StartHookKeeper();
 
         if (Cfg.StatusBarEnabled) { _statusBar = new StatusBarWindow(); }   // 触顶呼出,不主动显示
 
         InitTray();
     }
 
+    /// <summary>安装切换器低级键盘钩子(热键来自 config.switcherHotkey,默认 Ctrl+Tab)。</summary>
+    private static void SetupSwitcherHook()
+    {
+        KeyboardHook.Configure(Cfg!.SwitcherHotkey);
+        KeyboardHook.SwitcherPressed -= OnSwitcherPressed;
+        KeyboardHook.SwitcherPressed += OnSwitcherPressed;
+        KeyboardHook.Enabled = true;
+        if (!KeyboardHook.IsInstalled && !KeyboardHook.Install()) Diag("KeyboardHook: install failed");
+    }
+
+    private static DispatcherTimer? _hookKeeper;
+
+    /// <summary>
+    /// 定期重装钩子,夺回「最后安装者优先」的最上层位置。
+    /// 输入法会在切换前台时重新挂钩;不重装的话表现为「用几次就失灵」。
+    /// 真正会让钩子被系统摘掉的是回调超时(见 KeyboardHook 注释),所以回调里已经不再做重活。
+    /// </summary>
+    private static void StartHookKeeper()
+    {
+        if (_hookKeeper != null) return;
+        _hookKeeper = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _hookKeeper.Tick += (_, _) =>
+        {
+            if (!Cfg!.SwitcherEnabled) return;
+            KeyboardHook.Reinstall();
+        };
+        _hookKeeper.Start();
+    }
+
+    private static void OnSwitcherPressed(bool backwards)
+    {
+        try { AppSwitcherWindow.HandleHotkey(backwards); }
+        catch (Exception ex) { LogError(ex); }
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         Cfg?.Save();
         if (_hotkeyOn && _spotHwnd != IntPtr.Zero) Native.UnregisterHotKey(_spotHwnd, HotkeyId);
-        if (_switcherHotkeysOn && _spotHwnd != IntPtr.Zero)
-        {
-            Native.UnregisterHotKey(_spotHwnd, HotkeySwitcher);
-            Native.UnregisterHotKey(_spotHwnd, HotkeySwitcherBack);
-        }
+        try { KeyboardHook.Uninstall(); } catch { /* 忽略 */ }
         if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
         try { _mutex?.ReleaseMutex(); } catch { /* 非拥有线程 */ }
         _mutex?.Dispose();
@@ -90,28 +126,39 @@ public partial class App : Application
         if (_spotHwnd == IntPtr.Zero || !Cfg!.SpotlightEnabled) return;
 
         var (mods, vk, ok) = HotkeyHelper.Parse(Cfg.Hotkey);
-        if (!ok) return;
+        if (!ok) { Diag($"Spotlight hotkey 无法解析: {Cfg.Hotkey}"); return; }
         _hotkeyOn = Native.RegisterHotKey(_spotHwnd, HotkeyId, mods, vk);
+        // 注册失败通常是别的程序占了同一个组合键 —— 记下来,不然用户只会觉得「按了没反应」
+        if (!_hotkeyOn) Diag($"Spotlight hotkey 注册失败(可能被占用): {Cfg.Hotkey}");
     }
 
-    private static bool _switcherHotkeysOn;
-
-    /// <summary>前台调度热键:Ctrl+Tab(前进)与 Ctrl+Shift+Tab(后退)。</summary>
+    /// <summary>
+    /// 前台调度热键(默认 Ctrl+Tab,前进)与反方向(加 Shift)。
+    /// 改走 KeyboardHook(低级键盘钩子)—— RegisterHotKey 会被输入法的同级钩子抢走。
+    /// 热键字符串来自 config.switcherHotkey,改键后这里会同步生效。
+    /// </summary>
     private static void RegisterSwitcherHotkeys()
     {
-        if (_switcherHotkeysOn && _spotHwnd != IntPtr.Zero)
+        if (!Cfg!.SwitcherEnabled)
         {
-            Native.UnregisterHotKey(_spotHwnd, HotkeySwitcher);
-            Native.UnregisterHotKey(_spotHwnd, HotkeySwitcherBack);
+            KeyboardHook.Enabled = false;
+            return;
         }
-        _switcherHotkeysOn = false;
-        if (_spotHwnd == IntPtr.Zero || !Cfg!.SwitcherEnabled) return;
+        SetupSwitcherHook();
+        if (!KeyboardHook.IsInstalled) Diag("SwitcherHotkeys: hook installed=false");
+    }
 
-        var (mods, vk, ok) = HotkeyHelper.Parse(Cfg.SwitcherHotkey);
-        if (!ok) return;
-        _switcherHotkeysOn =
-            Native.RegisterHotKey(_spotHwnd, HotkeySwitcher, mods, vk) &&
-            Native.RegisterHotKey(_spotHwnd, HotkeySwitcherBack, mods | Native.MOD_SHIFT, vk);
+    /// <summary>少量诊断日志(只记启动期/失败,不记录每次按键)。</summary>
+    private static void Diag(string msg)
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(AppConfig.Dir);
+            System.IO.File.AppendAllText(
+                System.IO.Path.Combine(AppConfig.Dir, "switcher.log"),
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {msg}\n");
+        }
+        catch { }
     }
 
     /// <summary>设置修改后重新应用(热键/主题/状态栏)。</summary>

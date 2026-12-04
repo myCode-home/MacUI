@@ -132,6 +132,80 @@ internal static class Native
         SetRoundRegion(hwnd, w, h, (int)Math.Round(radiusDip * scale));
     }
 
+    // ---------- 多显示器 ----------
+    /// <summary>
+    /// 取某点所在显示器的全区域/工作区(物理像素)与缩放比。
+    /// WPF 的 SystemParameters 只描述主屏 —— 多屏必须走 MonitorFromPoint。
+    /// 缩放比必须来自该显示器本身(GetDpiForMonitor),否则副屏 150% 时按 100% 算会整体偏小/偏移。
+    /// </summary>
+    public static bool GetMonitorForPoint(int physX, int physY,
+        out RECT monitor, out RECT work, out double scale)
+    {
+        monitor = default;
+        work = default;
+        scale = 1.0;
+
+        IntPtr hMon = MonitorFromPoint(new POINT { X = physX, Y = physY }, MONITOR_DEFAULTTONEAREST);
+        if (hMon == IntPtr.Zero) return false;
+
+        var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetMonitorInfo(hMon, ref mi)) return false;
+
+        monitor = mi.rcMonitor;
+        work = mi.rcWork;
+        scale = GetMonitorScale(hMon);
+        return true;
+    }
+
+    /// <summary>鼠标当前所在显示器(物理像素 + 该屏缩放比)。失败时回落到主屏。</summary>
+    public static bool GetCursorMonitor(out RECT monitor, out RECT work, out double scale)
+    {
+        if (GetCursorPos(out var p) && GetMonitorForPoint(p.X, p.Y, out monitor, out work, out scale))
+            return true;
+
+        int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+        monitor = new RECT { Left = 0, Top = 0, Right = w, Bottom = h };
+        work = monitor;
+        scale = 1.0;
+        return false;
+    }
+
+    // ---------- 显示器缩放(Per-Monitor DPI) ----------
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hMon, int dpiType, out uint dpiX, out uint dpiY);
+    private const int MDT_EFFECTIVE_DPI = 0;
+
+    /// <summary>显示器缩放比(1.0 = 100%)。取不到时按 96 DPI 处理。</summary>
+    public static double GetMonitorScale(IntPtr hMon)
+    {
+        try
+        {
+            if (hMon != IntPtr.Zero
+                && GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0
+                && dpiX > 0)
+                return dpiX / 96.0;
+        }
+        catch { /* 老系统没有 shcore */ }
+        return 1.0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO mi);
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+
     // ---------- 系统设置变更广播(切换深/浅色后通知所有窗口) ----------
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, string lParam,
@@ -255,15 +329,72 @@ internal static class Native
         catch { return "EN"; }
     }
 
-    /// <summary>取窗口自身图标(WM_GETICON → 类图标),失败返回 IntPtr.Zero。</summary>
-    public static IntPtr GetWindowIcon(IntPtr hwnd)
+    /// <summary>
+    /// 取窗口图标,失败返回 <see cref="IntPtr.Zero"/>。
+    /// <paramref name="ownsHandle"/> 为 true 表示句柄是本次新分配的(SHGetFileInfo 分支),
+    /// 调用方用完必须 <see cref="DestroyIcon"/>;为 false 表示窗口/类自有,绝对不能销毁。
+    /// </summary>
+    public static IntPtr GetWindowIcon(IntPtr hwnd, out bool ownsHandle)
     {
+        ownsHandle = false;
+
+        // 1) 窗口自己声明的图标(最准确,含 UWP 的应用图标)
         IntPtr h = SendMessage(hwnd, WM_GETICON, (IntPtr)1, IntPtr.Zero);   // ICON_BIG
         if (h == IntPtr.Zero) h = SendMessage(hwnd, WM_GETICON, IntPtr.Zero, IntPtr.Zero); // ICON_SMALL
         if (h == IntPtr.Zero) h = GetClassLongPtr(hwnd, GCLP_HICON);
         if (h == IntPtr.Zero) h = GetClassLongPtr(hwnd, GCLP_HICONSM);
-        return h;
+        if (h != IntPtr.Zero) return h;
+
+        // 2) 兜底:按窗口所属进程的 exe 路径查图标。
+        //    很多程序(如 Windows 设置、部分 Qt/Electron 应用)主窗口不响应 WM_GETICON,
+        //    只靠上面几步就会拿到 0 → 切换器里显示空白方块。
+        string? exe = GetProcessImagePath(hwnd);
+        if (string.IsNullOrEmpty(exe)) return IntPtr.Zero;
+
+        try
+        {
+            var shfi = new SHFILEINFOW();
+            if (SHGetFileInfo(exe, 0, ref shfi, (uint)Marshal.SizeOf<SHFILEINFOW>(),
+                    SHGFI_ICON | SHGFI_LARGEICON) != IntPtr.Zero && shfi.hIcon != IntPtr.Zero)
+            {
+                ownsHandle = true;   // 这个句柄必须还,否则每次刷新漏一个
+                return shfi.hIcon;
+            }
+        }
+        catch { /* 忽略 */ }
+        return IntPtr.Zero;
     }
+
+    /// <summary>取窗口所属进程的 exe 完整路径(失败返回 null)。</summary>
+    public static string? GetProcessImagePath(IntPtr hwnd)
+    {
+        try
+        {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0) return null;
+
+            IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return null;
+            try
+            {
+                var sb = new System.Text.StringBuilder(1024);
+                int size = sb.Capacity;
+                if (QueryFullProcessImageName(hProc, 0, sb, ref size)) return sb.ToString();
+                return null;
+            }
+            finally { CloseHandle(hProc); }
+        }
+        catch { return null; }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool QueryFullProcessImageName(IntPtr hProcess, uint flags,
+        System.Text.StringBuilder exeName, ref int size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr h);
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
     /// <summary>给窗口加 WS_EX_NOACTIVATE(点击不抢焦点,且从 Win+Tab 任务视图/Alt+Tab 中排除)。</summary>
     public static void MakeNoActivate(IntPtr hwnd)

@@ -14,8 +14,11 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <Version>1.0.0</Version>
     <Product>MacUI</Product>
-    <Description>macOS 风格桌面增强工具:状态栏 / Dock / 小卡片 / 桌面图标 / Spotlight</Description>
+    <Description>macOS 风格桌面增强:Spotlight 搜索 / 前台调度 / 触顶状态栏 / 控制中心</Description>
     <DebugType>embedded</DebugType>
+    <!-- WFAC010: WinForms 分析器建议用 SetHighDpiMode 代替 manifest。
+         本程序是 WPF 主体,WinForms 只用来放托盘图标,DPI 由 manifest 的 PerMonitorV2 控制,故忽略。 -->
+    <NoWarn>$(NoWarn);WFAC010</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

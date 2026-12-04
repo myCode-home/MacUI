@@ -13,7 +13,7 @@ public class RunningApp
     public bool Minimized;
 }
 
-/// <summary>轮询当前运行中的可见应用窗口(用于 Dock 运行指示点与激活)。</summary>
+/// <summary>轮询当前运行中的可见应用窗口(供 Ctrl+Tab 切换器与状态栏图标行使用)。</summary>
 public static class RunningApps
 {
     /// <summary>
