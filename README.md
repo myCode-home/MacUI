@@ -20,6 +20,26 @@
 - `Ctrl+Space` 会覆盖系统中英文输入法切换(可在设置改为 `Alt+Space` 等)
 - `Ctrl+Tab` 会覆盖浏览器/编辑器内的"切换标签页"(可在 config 改键)
 
+## 安装(可选目录)
+
+装到哪个盘、哪个目录由你决定,不写死 C 盘。仓库自带安装脚本:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1                             # 弹窗选目录
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -InstallDir D:\app\MacUI    # 直接指定
+```
+
+不传 `-InstallDir` 会弹出文件夹选择框(默认定位到 `D:\app`,可在其中新建子目录),脚本会在选中位置建一个 `MacUI` 文件夹。
+
+脚本依次做五件事:停掉正在运行的实例 → `dotnet publish` 最新代码 → 写开机自启(`HKCU\...\Run`) → 建开始菜单快捷方式 → 启动新版本。
+
+- 换目录:再执行一次并指定新路径即可,自启与快捷方式会自动跟着改
+- 清理旧目录:加 `-RemoveOld`(默认只提示、不删)
+- 只装不启动:加 `-NoLaunch`
+- 目标目录需要管理员权限时(如 `C:\Program Files`),请用管理员身份运行脚本
+
+卸载:删除安装目录,再删注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `MacUI` 值和开始菜单里的 `MacUI.lnk`。
+
 ## 构建
 
 需 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)(Windows):
